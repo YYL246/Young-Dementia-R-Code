@@ -1,0 +1,389 @@
+---
+title: "2_year_data_script"
+output: html_document
+date: "2026-06-08"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# Libraries & Setups 
+```{r}
+library(readr)
+library(tidyverse)
+library(paletteer)
+library(janitor)
+library(DiagrammeR)
+library(readxl)
+library(forcats)
+library(khroma)
+library(scales)
+library(gt)
+library(gtsummary)
+
+dataRaw <- read_csv("dataRaw.csv") %>% clean_names()
+dataRaw <- dataRaw %>%
+  rename(group = helper_young) %>%
+  rename(rejected_by_code = rejected_by_us_y_n)%>%
+  mutate(
+    team_start_date = as.Date(team_start_date, format = "%d/%m/%Y %H:%M"),
+    team_end_date = as.Date(team_end_date, format = "%d/%m/%Y %H:%M")
+  )
+
+#color
+bright <- color("muted")
+my_colors <- bright(9)
+plot_scheme(my_colors)
+
+```
+# Data cleaning
+## Cleaning
+```{r Deduplication}
+# 1. Deduplicate 
+dataDeduplicated <- dataRaw %>%
+  arrange(rio_id, team_start_date) %>% ## Ensure sequential comparison
+  group_by(rio_id) %>% ## Group by individual person
+  filter(row_number() == 1 | team_start_date > lag(team_end_date)) %>% ## Filter out the duplicates
+  ungroup()
+```
+
+## Helpers
+```{r Helper columns}
+## Figure out who's been rejected
+dataPrepared <- dataDeduplicated %>%
+  mutate(
+    Days_to_discharge = as.numeric(difftime(team_end_date,team_start_date,units = "days")),
+    rejected = case_when(
+      is.na(team_end_date) ~ "No",
+      Days_to_discharge < 30 ~ "Yes",
+      TRUE ~ "No"
+    )) 
+
+
+# Create column: ethnicity_strat: Bangladeshi, White, Other
+dataPrepared <- dataPrepared %>%
+  mutate(ethnicity_strat = case_when(
+    ethnicity == "Asian or Asian British - Bangladeshi" ~ "Bangladeshi",
+    ethnicity %in% c("White - Any other White background", 
+                     "White - British", 
+                     "White - Irish") ~ "White",
+    TRUE ~ "Other" # This catches everyone else
+  ))
+
+# Create column: Referral_Year
+dataPrepared <- dataPrepared %>%
+  mutate(
+    referral_year = year(as.Date(team_start_date))
+  )
+
+# Create column: whether the person had been diagnosed
+dataPrepared <- dataPrepared %>%
+  mutate(has_diagnosis = !is.na(diagnosis_code)) 
+
+# Diagnosis categories
+helperDiagnosisMapping <- read_xlsx("Diagnosis mapping.xlsx", sheet = 2)
+dataPrepared <- dataPrepared %>% 
+  left_join(helperDiagnosisMapping, by = "diagnosis_name")
+
+# Time to diagnosed and seen: coerce into numerical
+dataPrepared <- dataPrepared %>% 
+  mutate(time_to_diagnosis_num = as.numeric(time_to_diagnosis)) %>%
+  mutate(time_to_seen_num = as.numeric(time_to_seen))
+
+# CT/MRI
+dataPrepared <- dataPrepared %>%
+  mutate(has_scans = if_else(ref_ct == "Y" | ref_mri == "Y", "Y", "N"))
+```
+
+```{r}
+temp <- dataPrepared %>% filter(rejected == "Yes") %>%filter(has_diagnosis == "TRUE") 
+```
+
+```{r Final cleaning}
+# Filter out the rejected (ie all accepted referrals)
+dataAccepted <- dataPrepared %>%
+  filter(rejected == "No")
+# Filter to only those with a diagnosis
+dataDiagnosed <- dataAccepted %>%
+  filter(has_diagnosis == "TRUE")
+# Combine dataPrepared and dataCleaned so I can compare all referrals vs accepted referrals.
+helperCombined <- bind_rows(
+  dataPrepared %>% mutate(status = "All Referrals"),
+  dataAccepted %>% mutate(status = "Accepted Only")
+)
+# Filter only the missing data
+dataMissingDiagnosis <- dataAccepted %>%
+  filter(has_diagnosis == "FALSE")
+
+```
+
+
+## Flowchart
+```{r Flowchart calculations}
+# missing diagnosis because case still open
+missing_open <- dataMissingDiagnosis %>% filter(is.na(team_end_date)) %>% nrow()
+# missing diagnosis even though case is closed
+missing_closed <- dataMissingDiagnosis %>% nrow - missing_open
+# Young diagnosed
+Young_diagnosed <- dataDiagnosed %>% filter(group == "Young") %>% nrow()
+# Old diagnosed
+Old_diagnosed <- dataDiagnosed %>% filter(group == "Old") %>% nrow()
+
+cat("MissingOpen = ", missing_open, "\n", 
+    "MissingClosed = ", missing_closed, "\n",
+    "Young_diagnosed = ", Young_diagnosed, "\n",
+    "Old_diagnosed = ", Old_diagnosed, "\n")
+
+```
+
+```{r Flowchart}
+mermaid("
+graph TD
+    All[All Records <br> n = 1813]
+    Duplicates[Duplicates <br> n = 13]
+    Deduplicated[Deduplicated <br> n = 1800]
+    Rejected[Rejected - closed <30 days <br> n = 633]
+    Accepted[Accepted <br> n = 1167]
+    No_diagnosis[No diagnosis <br> n = 361]
+    Diagnosed[Diagnosis of any kind <br> n = 806]
+    MissingOpen[Missing because case still open <br> n=46]
+    MissingClosed[Missing even though case is closed <br> n=315]
+    Young_diagnosed[Young <br> n = 159]
+    Old_diagnosed[Old <br> n = 647]
+    
+    All --> Duplicates
+    All --> Deduplicated
+    
+    Deduplicated --> Rejected
+    Deduplicated --> Accepted
+    
+    Accepted --> No_diagnosis
+    Accepted --> Diagnosed
+    
+    No_diagnosis --> MissingOpen
+    No_diagnosis --> MissingClosed
+    
+    Diagnosed --> Young_diagnosed
+    Diagnosed --> Old_diagnosed
+")
+```
+## Missing reasons
+```{r}
+dataAccepted %>%
+  filter(!is.na(reason_missing_code)) %>%
+  group_by(reason_missing_code) %>%
+  summarise(
+    n = n(),
+    percentage = percent(n()/nrow(.))
+  )
+```
+
+
+# Analysis
+## Referral and wait time
+There is a significant difference between young and old (young people wait on averge 28 days more for the diagnosis), and this link was not moderated by gender, ethnicity or diagnosis.
+
+```{r Regression for wait time - not much here}
+# Factor group
+dataDiagnosed <- dataDiagnosed %>%
+  mutate(group_factor = factor(group, levels = c("Old", "Young")),
+         gender_factor = factor(gender,levels = c("Male","Female")),
+         ethnicity_strat_factor = factor(ethnicity_strat, levels = c("Bangladeshi","White","Other")))
+
+# T-test for difference btween young and old groups
+t_test_results <- t.test(time_to_diagnosis_num ~ group_factor, data = dataDiagnosed)
+print(t_test_results)
+
+# Regression model for moderation
+model_all_moderators <- lm(
+  time_to_diagnosis_num ~ group_factor * gender_factor + 
+                          group_factor * ethnicity_strat_factor +
+                          group_factor * diagnosis_coding_lower_level,
+  data = dataDiagnosed %>% filter(diagnosis_coding_higher_level == "Dementia"|diagnosis_coding_higher_level == "MCI")
+)
+summary(model_all_moderators)
+
+```
+
+## CORE-10
+```{r How many had CORE-10}
+dataAccepted %>% filter(group == "Young")
+dataAccepted %>%
+  filter(group=="Young") %>%
+  mutate(tool_core_10 = as.numeric(as.character(tool_core_10))) %>%
+  filter(!is.na(tool_core_10)) %>%
+  select(tool_core_10)
+```
+
+
+```{r What is the average CORE 10 score in those diagnosed vs not diagnosed?}
+dataAccepted %>% 
+  filter(group == "Young") %>%
+  mutate(tool_core_10 = as.numeric(as.character(tool_core_10))) %>%
+  group_by (diagnosis = diagnosis_coding_higher_level) %>%
+    filter(!is.na(tool_core_10)) %>%
+  summarise(mean_CORE_10 = round(mean(tool_core_10),digits = 2),
+             n=n(),
+            .groups = "drop") %>%
+  gt()
+
+```
+## Hearing
+```{r}
+
+# Helper column
+hearingHelperYoung <- dataAccepted %>% 
+  filter(group == "Young") %>%
+  mutate(hearingCoding = case_when(
+    hearing_issue_na_a_y_n == "A" ~ "Hearing Impaired",
+    hearing_issue_na_a_y_n == "Y" ~ "Hearing Impaired",
+    hearing_issue_na_a_y_n == "y" ~ "Hearing Impaired",
+    hearing_issue_na_a_y_n == "Suspicion" ~ "Hearing Impaired",
+    hearing_issue_na_a_y_n == "N" ~ "No Issue",
+    hearing_issue_na_a_y_n == "NA" ~ "Not Reported",
+    is.na(hearing_issue_na_a_y_n) ~ "Not Reported"
+  )) %>%
+  mutate(hasHearingAid = case_when(
+    hearing_issue_na_a_y_n == "A" ~ "Yes",
+    .default = "No"
+  ))
+
+# What proportion of young people have we reported about hearing problems? - 26%
+hearingHelperYoung %>%
+  group_by(hearingCoding) %>%
+  summarise(n = n(),
+            percentage = percent(n()/nrow(.))
+            )
+
+# Of the people whom we've asked, what proportion of young people are hearing impaired?  - 57%
+hearingHelperYoung %>%
+  filter(hearingCoding != "Not Reported") %>%
+  group_by(hearingCoding) %>%
+  summarise(n = n(),
+            percentage = percent(n()/nrow(.))
+            )
+# Of the hearing impaired, what precentage has hearing aid?  - 17%
+hearingHelperYoung %>%
+  filter(hearingCoding != "Not Reported") %>%
+  group_by(hasHearingAid) %>%
+  summarise(
+    n = n(),
+    percentage = percent(n()/nrow(.)) 
+  )
+# just for fun
+hearingHelperYoung %>%
+  group_by(ethnicity_strat) %>%
+  summarise(
+    n = sum(hasHearingAid == "Yes"),
+    percentage = percent(n/n()) 
+  )
+
+# Francis et al 2026: Longer duration of hearing loss determines increased risk for Alzheimer's disease and vascular dementia, and screening and intervention for hearing loss from mid-life may help reduce dementia.(https://pmc.ncbi.nlm.nih.gov/articles/PMC12855611/)
+# EuroTrak UK 2025 hearing aid adoption rate: 50.5% 
+
+```
+## Demographics
+```{r demographics}
+dataPrepared %>%
+  filter(gender != "Unknown") %>%
+  mutate(across(where(is.factor), forcats::fct_drop)) %>%
+  group_by(group) %>%
+  tbl_summary(
+    by = group,
+    include = c(age, gender, ethnicity_strat),
+    statistic = list(age ~ "{mean}"),
+    label = list(ethnicity_strat ~ "Ethnicity", age ~ "Average Age", gender ~ "Gender"),
+    digits = list(
+      age ~ 1,                        # 1 decimal for mean/SD
+      all_categorical() ~ c(0, 1)     # 0 decimals for n, 1 decimal for %
+    ),
+    sort = all_categorical() ~ "frequency"
+  )
+```
+
+
+# Further analysis
+## Burden if accepting all Bangladeshi young referral
+```{r}
+# How many more people will we need to assess if we take every young person who's Bangladeshi
+## n(young Bangladeshi people rejected)
+dataPrepared %>%
+  filter(group == "Young") %>%
+  filter(rejected == "Yes") %>%
+  filter(ethnicity_strat == "Bangladeshi") %>%
+  nrow()
+
+```
+
+## Missing diagnosis
+```{r}
+dataAccepted %>% 
+  filter(group == "Young") %>%
+  filter(rejected == "No") %>%
+  filter(!is.na(team_end_date)) %>% 
+  group_by(has_diagnosis) %>%
+  summarise(n = n()) %>%
+  
+  
+```
+## Instruments
+```{r}
+# How many people used what 
+dataAccepted %>%
+  filter(group == "Young") %>%
+  count(!is.na(tool_mini_ace)) %>%
+  mutate(pct = n/220)
+
+# Diagnostic threshold
+dataDiagnosed_threshold <- dataDiagnosed %>%
+  mutate(has_dementia = case_when(
+    diagnosis_coding_higher_level == "Dementia" ~ "Dementia",
+    diagnosis_coding_higher_level == "MCI" ~ "MCI",
+    TRUE ~ "Other"
+  )) %>%
+  filter(rio_id != "21531333") #known misentry case
+
+tool = "tool_ace_iii"
+summary <- dataDiagnosed_threshold %>% 
+  filter(group == "Young") %>%
+  group_by(has_dementia) %>%
+  filter(!is.na(.data[[tool]])) %>%
+  summarise(
+    n = n(),
+    mean = round(mean(as.numeric(.data[[tool]]),na.rm = TRUE),digits = 1),
+    median = median(as.numeric(.data[[tool]]),na.rm = TRUE),
+    min = min(as.numeric(.data[[tool]]),na.rm = TRUE),
+    max = max(as.numeric(.data[[tool]]),na.rm = TRUE)
+    )
+
+View(summary)
+
+dataDiagnosed %>% 
+  filter(group == "Young") %>%
+  filter(diagnosis_coding_higher_level == "Dementia") %>%
+  filter(tool_ace_iii >90)
+
+```
+## Imaging
+```{r}
+dataDiagnosed %>%
+  filter(group == "Young") %>%
+  filter(is.na(ref_mri) & is.na(ref_ct)) %>%
+  count(diagnosis_coding_lower_level) 
+```
+
+## Post diagnosis
+```{r}
+# how many people had some sort of onward support  - among diagnosed
+dataAccepted %>% 
+  filter(group == "Young") %>%
+  filter(!is.na(ref_ot) | !is.na(ref_neuropsych) | !is.na(ref_social_care) | 
+         )
+
+#how many people had some sort of onward support  - among diagnosed
+dataDiagnosed %>% 
+  filter(group == "Young") %>%
+  filter(diagnosis_coding_higher_level == "Dementia"|diagnosis_coding_higher_level == "MCI")
+```
+

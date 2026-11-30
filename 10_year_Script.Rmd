@@ -1,0 +1,1824 @@
+---
+output:
+  pdf_document: default
+  html_document: default
+editor_options:
+  chunk_output_type: inline
+---
+# Import & Libraries
+```{r Library}
+library(readxl)
+library(dplyr)
+library(tidyr)
+library(lubridate)
+library(ggplot2)
+library(openxlsx)
+library(ggpubr)
+library(plotly)
+library(forcats)
+library(knitr)
+library(janitor)
+library(flextable)
+library(RColorBrewer)
+library(scales)
+library(gtsummary)
+library(paletteer)
+library(gghighlight)
+library(khroma)
+library(DiagrammeR)
+library(gt)
+library(stringr)
+library(scales)
+
+```
+
+```{r Import}
+dataRaw <- read_excel("THDMC_10_year_data.xlsx")
+```
+
+```{r Colour}
+bright <- color("muted")
+my_colors <- bright(9)
+plot_scheme(my_colors)
+```
+
+
+# Data preparation
+```{r Deduplication}
+# 1. Deduplicate 
+dataDeduplicated <- dataRaw %>%
+  arrange(ClientID, TeamStartDate) %>% ## Ensure sequential comparison
+  group_by(ClientID) %>% ## Group by individual person
+  filter(row_number() == 1 | TeamStartDate > lag(TeamEndDate)) %>% ## Filter out the duplicates
+  ungroup()
+  
+# 2. Checking
+zcheck_dedup <- dataDeduplicated %>%
+  group_by(ClientID) %>% ## Group by individual person
+  mutate(entry_count = n()) %>% ## add a column for number of referrals
+  filter(entry_count > 1) %>% ## filter for those with multiple
+  ungroup()
+```
+
+## Helper
+```{r Helper columns}
+# Create column: Whether the person had been rejected by us
+dataPrepared <- dataDeduplicated %>%
+  mutate(
+    Days_to_discharge = as.numeric(difftime(DischargeDate, ReferralDate, units = "days")), #Helper 
+    Rejected = ifelse(is.na(DischargeDate), "Unknown", ifelse(Days_to_discharge < 30, "Yes", "Unknown"))
+  ) %>%
+  select(-Days_to_discharge) ## drop the temporary days_in_service column
+
+# Create column: whether the person had been diagnosed
+dataPrepared <- dataPrepared %>%
+  mutate(has_diagnosis = !is.na(PrimaryDiagnosis)) 
+
+# Create column: young/old
+dataPrepared<-dataPrepared %>%
+  mutate(
+    Group = ifelse(AgeAtReferral<66,"Young","Old")
+  )
+
+# Create column: ethnicity_strat (for stratification): Bangladeshi, White, Other
+dataPrepared <- dataPrepared %>%
+  mutate(Ethnicity_strat = case_when(
+    Ethnicity == "Asian or Asian British - Bangladeshi" ~ "Bangladeshi",
+    Ethnicity %in% c("White - Any other White background", 
+                     "White - British", 
+                     "White - Irish") ~ "White",
+    TRUE ~ "Other" # This catches everyone else
+  ))
+
+# Create column: Referral_Year
+dataPrepared <- dataPrepared %>%
+  mutate(
+    Referral_Year = year(as.Date(TeamStartDate))
+  )
+
+# Create column: Referral_Year_strat (for stratification)
+dataPrepared <- dataPrepared %>%
+  mutate(Referral_Year_strat = case_when(
+    Referral_Year <= 2018 ~ "Early(2015-2018)",
+    Referral_Year >= 2019 & Referral_Year <=2022 ~ "Middle(2019-2022)",
+    Referral_Year >=2023 ~ "Recent(2023-2025)",
+    TRUE ~ "Unknown"
+  ))
+
+# Diagnosis
+helperDiagnosisMapping <- read_xlsx("Diagnosis mapping.xlsx", sheet = 2)
+
+helperDiagnosisMapping <- helperDiagnosisMapping %>%
+  mutate(
+    diagnosis_coding_lower_level = case_when(
+      diagnosis_name == "Multi-infarct dementia" ~ "Vascular Dementia",
+      TRUE ~ diagnosis_coding_lower_level
+    )
+  )
+
+dataPrepared <- dataPrepared %>% 
+  rename(diagnosis_name = `Diagnosis Name`) %>%
+  left_join(helperDiagnosisMapping, by = "diagnosis_name")
+```
+
+
+```{r Diagnosis helper}
+mappingDiagnosisMapping <- read_excel("Diagnosis_Mapping.xlsx") 
+mappingDiagnosisLookup <- mappingDiagnosisMapping %>%
+  group_by(mapping_code) %>%
+  summarise(freq = sum(freq)) %>%
+  arrange(desc(freq))
+
+# Join to main dataset
+# Step 1: create ranked mapping lookup
+mappingRanked <- mappingDiagnosisLookup %>%
+  group_by(mapping_code) %>%
+  summarise(mapping_freq = sum(freq)) %>%
+  arrange(desc(mapping_freq)) %>%
+  mutate(mapping_rank = row_number()) %>%
+  select(mapping_code, mapping_rank)
+
+
+# Step 2: join lookup to main mapping table to get mapping_code per diagnosis
+mappingWithRank <- mappingDiagnosisMapping %>%
+  select(PrimaryDiagnosis, mapping_code) %>%
+  left_join(mappingRanked, by = "mapping_code")
+
+# Step 3: join onto your main database
+dataPrepared <- dataPrepared %>%
+  left_join(mappingWithRank, by = "PrimaryDiagnosis")
+```
+
+
+```{r The Mystery of the Undiagnosed}
+# People who are seen but not diagnosed
+zcheck_undiagnosed <- dataPrepared %>%
+  filter(Rejected == "Unknown" & has_diagnosis=="FALSE")
+
+# People who are seen, not diagnosed, but also not discharged
+zcheck_undiagnosed_undischarged <- zcheck_undiagnosed %>% filter(is.na(TeamEndDate))
+
+# People who are seen, not diagnosed, but also discharged 
+zcheck_undiagnosed_discharged <- zcheck_undiagnosed %>% filter(!is.na(TeamEndDate))
+
+```
+
+## Missing data (diagnosis)
+### Validation sample
+```{r Stratified sampling}
+# 1. Define your total desired sample size, and set random seed
+total_sample_size <- 158 # Change this to your actual target size
+target_n <- total_sample_size / 2 
+set.seed(123)
+
+# 2. Split the dataset by your quota rule
+zcheck_undiagnosed_discharged_young <- zcheck_undiagnosed_discharged %>% filter(Group == "Young")
+zcheck_undiagnosed_discharged_old <- zcheck_undiagnosed_discharged %>% filter(Group == "Old")
+
+# 3. Create a quick function for proportional stratified sampling
+stratified_sampler <- function(data, target_size) {
+  data %>%
+    group_by(Ethnicity_strat, Gender, Referral_Year_strat) %>%
+    # Samples from each stratum proportionally to its size
+    slice_sample(prop = target_size / nrow(data)) %>%
+    ungroup()
+}
+
+# 4. Apply the sampling and bind them back together
+missingDataSample <- bind_rows(
+  stratified_sampler(zcheck_undiagnosed_discharged_young, target_n),
+  stratified_sampler(zcheck_undiagnosed_discharged_old, target_n)
+)
+
+# 5. Verify it worked perfectly!
+table(missingDataSample$Group)
+table(missingDataSample$Ethnicity_strat, missingDataSample$Gender, missingDataSample$Referral_Year_strat)
+
+# Sample file
+write.xlsx(missingDataSample, file = "Diagnosis_Validation_Sample.xlsx")
+```
+## Validated sample
+```{r Validated sample}
+# Preparing data
+missingDataValidatedSample <- read_excel("Validated_Sample.xlsx")
+# Filter to only those coded
+missingDataValidatedSample <- missingDataValidatedSample %>%
+  filter(!is.na(`Reason why no diagnosis`))
+```
+
+``` {r Why no diagnosis?}
+# Calculate counts and percentages and store them in a dataframe
+missingDataSummary <- missingDataValidatedSample %>%
+  group_by(`Reason why no diagnosis`) %>%
+  summarise(Count = n()) %>%
+  # Add a row for the undischarged
+  add_row(
+    `Reason why no diagnosis`="OpenCase", 
+    Count = nrow(missingDataSample)/1390*nrow(zcheck_undiagnosed_undischarged)) %>%
+  mutate(
+    Percentage = (Count / sum(Count)) * 100,
+    # Create a clean label combining the reason and the percentage
+    Label = paste0(`Reason why no diagnosis`, "\n", round(Percentage, 1), "%")
+  ) %>%
+  arrange(desc(Percentage)) # Order for a nicer-looking chart
+
+# View the calculated values in the console
+print(missingDataSummary)
+
+# Pie chart
+zfigMissingDataByDiagnosis<-plot_ly(missingDataSummary, 
+        labels = ~`Reason why no diagnosis`, 
+        values = ~Percentage, 
+        type = 'pie',
+        textinfo = 'percent',
+        colors = my_colors
+        ) %>%
+  layout(title = 'Breakdown of reasons for missing diagnosis')
+
+
+# Display the chart
+print(zfigMissingDataByDiagnosis)
+
+
+
+
+
+
+# Number of dementia diagnosis
+dataDiagnosed %>% filter(diagnosis_coding_higher_level == "Dementia" | diagnosis_coding_higher_level == "MCI") %>% nrow()
+
+```
+
+
+
+## Final cleaning & setting up data
+```{r Dataframes and helper dataframes}
+# Clean names
+dataPrepared <- dataPrepared %>%
+  clean_names()
+# Filter out the rejected (ie all accepted referrals)
+dataCleaned <- dataPrepared %>%
+  filter(rejected == "Unknown")
+# Filter to only those with a diagnosis
+dataDiagnosed <- dataPrepared %>%
+  filter(has_diagnosis == "TRUE")
+# Combine dataPrepared and dataCleaned so I can compare all referrals vs accepted referrals.
+helperCombined <- bind_rows(
+  dataPrepared %>% mutate(status = "All Referrals"),
+  dataCleaned %>% mutate(status = "Accepted Only")
+)
+# Filter only the missing data
+dataMissingDiagnosis <- dataCleaned %>%
+  filter(has_diagnosis == "FALSE")
+```
+
+## Flowchart
+```{r Flowchart calculations}
+dataMissingDiagnosis <- dataCleaned %>%
+  filter(has_diagnosis == "FALSE")
+# missing diagnosis because case still open
+missing_open <- dataMissingDiagnosis %>% filter(is.na(team_end_date)) %>% nrow()
+# missing diagnosis even though case is closed
+missing_closed <- dataMissingDiagnosis %>% nrow - missing_open
+# Young diagnosed
+Young_diagnosed <- dataDiagnosed %>% filter(group == "Young") %>% nrow()
+# Old diagnosed
+Old_diagnosed <- dataDiagnosed %>% filter(group == "Old") %>% nrow()
+
+cat("MissingOpen = ", missing_open, "\n", 
+    "MissingClosed = ", missing_closed, "\n",
+    "Young_diagnosed = ", Young_diagnosed, "\n",
+    "Old_diagnosed = ", Old_diagnosed, "\n")
+
+```
+
+```{r Flowchart}
+mermaid("
+graph TD
+    All[All Records <br> n = 7185]
+    Duplicates[Duplicates <br> n = 91]
+    Deduplicated[Deduplicated <br> n = 7094]
+    Rejected[Rejected - closed <30 days <br> n = 1671]
+    Accepted[Accepted <br> n = 5423]
+    No_diagnosis[No diagnosis <br> n = 1599]
+    Diagnosed[Diagnosis of any kind <br> n = 3824]
+    MissingOpen[Missing because case still open <br> n=342]
+    MissingClosed[Missing even though case is closed <br> n=1390]
+    Young_diagnosed[Young <br> n = 941]
+    Old_diagnosed[Old <br> n = 2883]
+    
+    All --> Duplicates
+    All --> Deduplicated
+    
+    Deduplicated --> Rejected
+    Deduplicated --> Accepted
+    
+    Accepted --> No_diagnosis
+    Accepted --> Diagnosed
+    
+    No_diagnosis --> MissingOpen
+    No_diagnosis --> MissingClosed
+    
+    Diagnosed --> Young_diagnosed
+    Diagnosed --> Old_diagnosed
+")
+```
+ 
+## Validation weighted - deprecated 
+```{r eval=FALSE, include=FALSE}
+# Get weights from accepted 
+# I need: gender(2) x ethnicity (3) x year(3)
+missing_weights <- dataCleaned %>% 
+  summarise(
+    fem_w_e = sum(gender == "Female" & 
+                  ethnicity_strat == "White" & 
+                  referral_year_strat == "Early(2015-2018)") / n(),
+    fem_w_m = sum(gender == "Female" & 
+                  ethnicity_strat == "White" & 
+                  referral_year_strat == "Middle(2019-2022)") / n(),
+    fem_w_l = sum(gender == "Female" & 
+                  ethnicity_strat == "White" & 
+                  referral_year_strat == "Recent(2023-2025)") / n(),
+    fem_b_e = sum(gender == "Female" & 
+                  ethnicity_strat == "Bangladeshi" & 
+                  referral_year_strat == "Early(2015-2018)") / n(),
+    fem_b_m = sum(gender == "Female" & 
+                  ethnicity_strat == "Bangladeshi" & 
+                  referral_year_strat == "Middle(2019-2022)") / n(),
+    fem_b_l = sum(gender == "Female" & 
+                  ethnicity_strat == "Bangladeshi" & 
+                  referral_year_strat == "Recent(2023-2025)") / n(),
+    fem_o_e = sum(gender == "Female" & 
+                  ethnicity_strat == "Other" & 
+                  referral_year_strat == "Early(2015-2018)") / n(),
+    fem_o_m = sum(gender == "Female" & 
+                  ethnicity_strat == "Other" & 
+                  referral_year_strat == "Middle(2019-2022)") / n(),
+    fem_o_l = sum(gender == "Female" & 
+                  ethnicity_strat == "Other" & 
+                  referral_year_strat == "Recent(2023-2025)") / n(),
+    male_w_e = sum(gender == "Male" & 
+                  ethnicity_strat == "White" & 
+                  referral_year_strat == "Early(2015-2018)") / n(),
+    male_w_m = sum(gender == "Male" & 
+                  ethnicity_strat == "White" & 
+                  referral_year_strat == "Middle(2019-2022)") / n(),
+    male_w_l = sum(gender == "Male" & 
+                  ethnicity_strat == "White" & 
+                  referral_year_strat == "Recent(2023-2025)") / n(),
+    male_b_e = sum(gender == "Male" & 
+                  ethnicity_strat == "Bangladeshi" & 
+                  referral_year_strat == "Early(2015-2018)") / n(),
+    male_b_m = sum(gender == "Male" & 
+                  ethnicity_strat == "Bangladeshi" & 
+                  referral_year_strat == "Middle(2019-2022)") / n(),
+    male_b_l = sum(gender == "Male" & 
+                  ethnicity_strat == "Bangladeshi" & 
+                  referral_year_strat == "Recent(2023-2025)") / n(),
+    male_o_e = sum(gender == "Male" & 
+                  ethnicity_strat == "Other" & 
+                  referral_year_strat == "Early(2015-2018)") / n(),
+    male_o_m = sum(gender == "Male" & 
+                  ethnicity_strat == "Other" & 
+                  referral_year_strat == "Middle(2019-2022)") / n(),
+    male_o_l = sum(gender == "Male" & 
+                  ethnicity_strat == "Other" & 
+                  referral_year_strat == "Recent(2023-2025)") / n()
+  ) %>% 
+  t() %>%
+  as.data.frame() %>%
+  setNames("weight")
+  
+
+# Calculated weighted missing diagnosis
+# base formula: num_of_missed_MCI_and_Dementia / (num_of_missed_MCI_and_Dementia + num_of_MCI_and_Dementia). 
+# num_of_missed_MCI_and_Dementia = E(missed_MCI_and_Dementia_in_strata / all_from_strata * weight) * all_missing
+missing_diagnosis_percent <- 
+  (missingDataValidatedSample %>% 
+     filter(Gender == "Female" & Ethnicity_strat == "White" & Referral_Year_strat == "Early(2015-2018)" &
+            `Reason why no diagnosis` %in% c("MCI Diagnosis", "Dementia Diagnosis")) %>% 
+     nrow()) /
+  (missingDataValidatedSample %>% 
+     filter(Gender == "Female" & Ethnicity_strat == "White" & Referral_Year_strat == "Early(2015-2018)") %>% 
+     nrow()) *
+  missing_weights["fem_w_e", "weight"] + 
+  
+```
+
+
+
+ 
+# Analysis
+# Demands & Capacity
+## Referral
+```{r FIG_Annual Referral Trends}
+# Referral numbers trend
+helperCombined %>%
+  mutate(status = fct_relevel(status, "All Referrals", "Accepted Only")) %>%
+  ggplot(aes(x= year(team_start_date),color = group, linetype = status))+
+  geom_line(stat="count")+
+  geom_point(stat = "count")+
+  scale_color_discrete(
+  breaks = c("Old", "Young"),
+  labels = c("Older", "Younger")
+)+
+  scale_x_continuous(breaks = 2015:2026)+
+  scale_y_continuous(breaks = seq(100,700,100))+
+  scale_linetype_manual(values = c("All Referrals" = "dashed", 
+                                   "Accepted Only" = "solid"))+
+  labs(
+    title = "Annual Referral Volume (2015-2025)",
+    x = "Year",
+    y = "Number of Referrals"
+  )
+
+## 2019: Splitted referral decision making from CMHT
+```
+```{r TEST_growth rates in referral}
+
+annual_referrals <- dataPrepared %>%
+  group_by(referral_year, group) %>%
+  summarise(
+    referrals = n_distinct(referral_id),
+    .groups = "drop"
+  )
+
+annual_referrals <- annual_referrals %>%
+  mutate(year_c = referral_year - min(referral_year))
+
+model_growth <- lm(
+  log(referrals) ~ year_c * group,
+  data = annual_referrals
+)
+
+summary(model_growth)
+
+summary(model)
+```
+
+```{r FIG_Young Onset Annual Referral Trend By Sex}
+# Referral numbers trend
+helperCombined %>%
+  filter(group == "Young") %>%
+  ggplot(aes(x= year(team_start_date),color = gender, linetype = status))+
+  geom_line(stat="count")+
+  geom_point(stat = "count")+
+  scale_x_continuous(breaks = 2015:2026)+
+  scale_y_continuous(breaks = seq(100,700,100))+
+  labs(
+    title = "Annual Young Onset Referral Volume By Sex",
+    x = "Year",
+    y = "Number of Referrals",
+    color = "Sex"
+  )
+```
+```{r FIG_Young Onset Annual Referral Trend By Ethnicity}
+# Referral numbers trend
+helperCombined %>%
+  filter(group == "Young") %>%
+  ggplot(aes(x= referral_year,color = ethnicity_strat, linetype = status))+
+  geom_line(stat="count")+
+  geom_point(stat = "count")+
+  scale_x_continuous(breaks = 2015:2026)+
+  scale_y_continuous(limits = c(0,210))+
+  labs(
+    title = "Annual Referral Volume By Ethnicity Among Younger People",
+    x = "Year",
+    y = "Number of Referrals",
+    color = "Ethnicity"
+  )
+
+# Deeperrrrrr
+# depression driving referral? 
+```
+```{r FIG_Bangladeshi Young Annual Referral Trend Deep dive}
+# Bangladeshi Young Annual Referral Trend by sex
+helperCombined %>%
+  filter(group == "Young" & ethnicity_strat == "Bangladeshi" & status == "All Referrals") %>%
+  ggplot(aes(x= referral_year,color = gender))+
+  geom_line(stat="count", linetype = "dashed")+
+  geom_point(stat = "count")+
+  scale_x_continuous(breaks = 2015:2026)+
+  scale_y_continuous(breaks = seq(100,700,100))+
+  labs(
+    title = "Bangladeshi Young Annual Referral Trend by sex",
+    x = "Year",
+    y = "Number of Referrals",
+    color = "Sex"
+  )
+
+# Bangladeshi Young Annual Referral Trend by interpreter needs
+helperCombined %>%
+  filter(group == "Young" & ethnicity_strat == "Bangladeshi" & status == "All Referrals") %>%
+  mutate(
+    interpreter_required = case_when(
+      interpreter_required == "Y" ~ "Yes",
+      TRUE ~ "No"
+    ),
+    interpreter_required = factor(interpreter_required, levels = c("Yes", "No"))
+  ) %>%
+  ggplot(aes(x= referral_year,color = interpreter_required))+
+  geom_line(stat="count", linetype = "solid")+
+  geom_point(stat = "count")+
+  scale_x_continuous(breaks = 2015:2026)+
+  scale_y_continuous(breaks = seq(100,700,100))+
+  scale_color_brewer(palette = "Set1") +
+  labs(
+    title = "Bangladeshi Young Annual Referral Trend by Interpreter Needs",
+    x = "Year",
+    y = "Number of Referrals",
+    color = "interpreter_required"
+    
+  )
+
+# Deeperrrrrr
+# depression driving referral? 
+```
+
+```{r FIG_Seasonal Referral Trends}
+dataPrepared %>%
+  mutate(
+    Year = year(team_start_date),
+    Month = month(team_start_date)
+  ) %>%
+  ggplot(aes(x= Month,color = group))+
+  geom_line(stat="count")+
+  geom_point(stat = "count")+
+  scale_x_continuous(breaks = 1:12)+
+  labs(
+    title = "Monthly Referrals Trends",
+    x = "Month",
+    y = "Number of Referrals"
+  )
+# Breakdown
+dataPrepared %>%
+  mutate(
+    Year = year(team_start_date),
+    Month = month(team_start_date)
+  ) %>%
+  ggplot(aes(x= Month,color = group))+
+  geom_line(stat="count")+
+  geom_point(stat = "count")+
+  scale_x_continuous(breaks = 1:12)+
+  facet_wrap(~Year)+
+  labs(
+    title = "Monthly Referrals Break Down",
+    x = "Month",
+    y = "Number of Referrals"
+  )
+```
+
+```{r collating ethnicity trends in tower hamlets}
+ethnicity_tower_hamlets <- read_excel("Tower Hamlets Ethnic Time Series/ethnic_series.xlsx")
+
+#build bangladeshi time series by age
+ethnicity_bangladeshi_series <- ethnicity_tower_hamlets %>%
+  select(
+    year = Date,
+    num_all_ages = 6,
+    num_over_50 = 21,
+    num_16_to_64 = 28,
+    num_25_to_49 = 14
+  ) %>%
+  mutate(
+    num_over_65 = num_all_ages - num_16_to_64,
+    num_50_to_64 = num_over_50 - num_over_65,
+  )
+
+ethnicity_bangladeshi_series %>%
+  pivot_longer(
+    cols = c(num_over_65, num_50_to_64),
+    names_to = "series",
+    values_to = "value"
+  ) %>%
+  ggplot(mapping = aes(x = year, y = value, colour = series)) +
+  geom_line(linetype = "solid") +
+  geom_point() +
+  scale_y_continuous(limits = c(0, NA)) +
+  scale_x_continuous(breaks = unique(ethnicity_bangladeshi_series$year)) +
+  scale_color_brewer(
+    palette = "Set1",
+    labels = c(num_over_65 = "Over 65", num_50_to_64 = "50 to 64")
+  ) +
+  labs(
+    title = "Bangladeshi Population in Tower Hamlets",
+    x = "Year",
+    y = "Population",
+    colour = "Age Group"
+  )
+```
+
+```{r Are there other ethnic groups?}
+census2021_ethnic_group <- read_excel("Tower Hamlets Ethnic Time Series/census2021_ethnic group.xlsx", sheet = "tower hamlets") 
+
+ethnicity_composition_2021 <- dataCleaned %>%
+  filter(referral_year == "2021") %>%
+  group_by(ethnicity) %>%
+  summarise(number_referred_2021 = n(), percent_among_referred_2021 = n()/sum(nrow(.)))
+
+ethnicity_composition_contrast <- dataCleaned %>% 
+  group_by(ethnicity) %>%
+  summarise(number_referred_10years = n(), percent_among_referred_10years = n()/sum(nrow(.))) %>%
+  left_join(census2021_ethnic_group, by = c("ethnicity" = "ethnic_group")) %>%
+  left_join(ethnicity_composition_2021, by = "ethnicity") %>%
+  filter(!is.na(percent)) %>%
+  select(
+    ethnicity,
+    percent_among_referred_10years,
+    percent_among_referred_2021,
+    tower_hamlets_pop = percent
+  ) %>%
+  arrange(desc(percent_among_referred_2021)) %>%
+  mutate(
+    percent_among_referred_10years = percent(percent_among_referred_10years, accuracy = 0.01),
+    percent_among_referred_2021 = percent(percent_among_referred_2021, accuracy = 0.01),
+    tower_hamlets_pop = percent(tower_hamlets_pop, accuracy = 0.01)
+  )
+
+write.csv(ethnicity_composition_contrast,"Tower Hamlets Ethnic Time Series/ethnicity_composition_contrast.csv")
+```
+
+
+## Wait times(average)
+```{r FIG_Intake to Appointment Young vs Old}
+dataCleaned %>%
+  ggplot(aes(x = referral_year, y = days_from_referral_to_first_appointment, colour = group)) +
+  # Use stat_summary to calculate the mean on the fly
+  stat_summary(fun = mean, geom = "line") +
+  stat_summary(fun = mean, geom = "point") +
+  scale_x_continuous(breaks = 2015:2026) +
+  labs(
+    title = "Average Referral to Appointment Waiting Time",
+    x = "Year",
+    y = "Average Number of Days"
+  ) 
+
+dataCleaned %>%
+  group_by(referral_year, group) %>%
+  summarise(mean_wait = mean(days_from_referral_to_first_appointment,na.rm = TRUE), .groups = "drop") %>%
+  pivot_wider(names_from = group, values_from = mean_wait) %>%
+  mutate(across(c(Young, Old), ~ round(.x, 0)),
+         Gap = round(Young - Old,0),
+         referral_year = as.character(referral_year)) %>%
+  rename('Year' = referral_year, 
+         'Young-Old' = Gap) %>%
+  flextable() %>%
+    add_header_lines("Mean wait time (days) from referral to first appointment") %>%
+    padding(i = 1, padding.top = 10, part = "header") %>%
+    bg(bg = "white", part = "all") %>%
+    autofit()
+```
+
+```{r Intake to Diagnosis Young vs Old}
+dataDiagnosed %>% 
+  ggplot(aes(
+    x = referral_year, 
+    y = days_from_referral_to_diagnosis, 
+    colour = group))+
+  stat_summary(fun = "mean", geom = "line")+
+  stat_summary(fun = "mean", geom = "point")+
+  scale_x_continuous(breaks = 2015:2026)+
+  labs(
+     title = "Average Referral to Diagnosis Waiting Time",
+    x = "Year",
+    y = "Average Number of Days"
+  )
+
+dataDiagnosed %>%
+  group_by(referral_year, group) %>%
+  summarise(mean_wait = mean(days_from_referral_to_diagnosis, na.rm = TRUE), .groups = "drop") %>%
+  pivot_wider(names_from = group, values_from = mean_wait) %>%
+  mutate(across(c(Young, Old), ~round(.x,0)),
+         gap = round(Young - Old, 0),
+         referral_year = as.character(referral_year)
+         )%>%
+  rename('Year' = referral_year,
+         'Young-Old' = gap) %>%
+  flextable()%>%
+    add_header_lines("Mean wait time (days) from referral to diagnosis")%>%
+    bg(bg = "white", part = "all") %>%
+    autofit()
+```
+```{r Wait time breakdown by gender}
+dataCleaned %>%
+  filter(group == "Young") %>%
+  ggplot(aes(x = referral_year, y = days_from_referral_to_first_appointment, colour = gender)) +
+  # Use stat_summary to calculate the mean on the fly
+  stat_summary(fun = mean, geom = "line") +
+  stat_summary(fun = mean, geom = "point") +
+  scale_x_continuous(breaks = 2015:2026) +
+  labs(
+    title = "Average Referral to Appointment Waiting Time by Sex",
+    x = "Year",
+    y = "Average Number of Days",
+    color = "Sex"
+  ) 
+
+dataDiagnosed %>% 
+  filter(group == "Young") %>%
+  ggplot(aes(
+    x = referral_year, 
+    y = days_from_referral_to_diagnosis, 
+    colour = gender))+
+  stat_summary(fun = mean, geom = "line")+
+  stat_summary(fun = mean, geom = "point")+
+  scale_x_continuous(breaks = 2015:2026)+
+  labs(
+     title = "Average Referral to Diagnosis Waiting Time by Sex",
+    x = "Year",
+    y = "Average Number of Days"
+  )
+```
+```{r Wait time breakdown by ethnicity}
+dataCleaned %>%
+  filter(group == "Young") %>%
+  ggplot(aes(x = referral_year, y = days_from_referral_to_first_appointment, colour = ethnicity_strat)) +
+  # Use stat_summary to calculate the mean on the fly
+  stat_summary(fun = mean, geom = "line") +
+  stat_summary(fun = mean, geom = "point") +
+  scale_x_continuous(breaks = 2015:2026) +
+  labs(
+    title = "Average Referral to Appointment Waiting Time by Ethnicity",
+    x = "Year",
+    y = "Average Number of Days"
+  ) 
+
+dataDiagnosed %>% 
+  filter(group == "Young") %>%
+  ggplot(aes(
+    x = referral_year, 
+    y = days_from_referral_to_diagnosis, 
+    colour = ethnicity_strat))+
+  stat_summary(fun = mean, geom = "line")+
+  stat_summary(fun = mean, geom = "point")+
+  scale_x_continuous(breaks = 2015:2026)+
+  labs(
+     title = "Average Referral to Diagnosis Waiting Time by ethnicity",
+    x = "Year",
+    y = "Average Number of Days"
+  )
+
+## Why? hollidays, no shows, interpreters, OT
+```
+
+## Wait times(median)
+```{r FIG_Intake to Appointment Young vs Old2}
+dataCleaned %>%
+  ggplot(aes(x = referral_year, y = days_from_referral_to_first_appointment, colour = group)) +
+  # Use stat_summary to calculate the mean on the fly
+  stat_summary(fun = median, geom = "line") +
+  stat_summary(fun = median, geom = "point") +
+  scale_x_continuous(breaks = 2015:2026) +
+  labs(
+    title = "Median Referral to Appointment Waiting Time",
+    x = "Year",
+    y = "Average Number of Days"
+  ) 
+
+dataCleaned %>%
+  group_by(referral_year, group) %>%
+  summarise(mean_wait = median(days_from_referral_to_first_appointment,na.rm = TRUE), .groups = "drop") %>%
+  pivot_wider(names_from = group, values_from = mean_wait) %>%
+  mutate(across(c(Young, Old), ~ round(.x, 0)),
+         Gap = round(Young - Old,0),
+         referral_year = as.character(referral_year)) %>%
+  rename('Year' = referral_year, 
+         'Young-Old' = Gap) %>%
+  flextable() %>%
+    add_header_lines("Median wait time (days) from referral to first appointment") %>%
+    bg(bg = "white", part = "all") %>%
+    autofit()
+```
+
+```{r Intake to Diagnosis Young vs Old2}
+dataDiagnosed %>% 
+  ggplot(aes(
+    x = referral_year, 
+    y = days_from_referral_to_diagnosis, 
+    colour = group))+
+  stat_summary(fun = median, geom = "line")+
+  stat_summary(fun = median, geom = "point")+
+  scale_x_continuous(breaks = 2015:2026)+
+  labs(
+     title = "Median Referral to Diagnosis Waiting Time",
+    x = "Year",
+    y = "Average Number of Days"
+  )
+
+dataDiagnosed %>%
+  group_by(referral_year, group) %>%
+  summarise(mean_wait = median(days_from_referral_to_diagnosis, na.rm = TRUE), .groups = "drop") %>%
+  pivot_wider(names_from = group, values_from = mean_wait) %>%
+  mutate(across(c(Young, Old), ~round(.x,0)),
+         gap = round(Young - Old, 0),
+         referral_year = as.character(referral_year)
+         )%>%
+  rename('Year' = referral_year,
+         'Young-Old' = gap) %>%
+  flextable()%>%
+    add_header_lines("Median wait time (days) from referral to diagnosis")%>%
+    bg(bg = "white", part = "all") %>%
+    autofit()
+
+# how many days? 
+dataDiagnosed %>%
+  filter(referral_year >2019) %>%
+  group_by(group) %>%
+  summarise(median(days_from_referral_to_diagnosis,na.rm = TRUE), .groups = "drop")
+```
+
+```{r Wait time breakdown by sex2}
+dataCleaned %>%
+  filter(group == "Young") %>%
+  ggplot(aes(x = referral_year, y = days_from_referral_to_first_appointment, colour = gender)) +
+  # Use stat_summary to calculate the mean on the fly
+  stat_summary(fun = median, geom = "line") +
+  stat_summary(fun = median, geom = "point") +
+  scale_x_continuous(breaks = 2015:2026) +
+  labs(
+    title = "Median Referral to Appointment Waiting Time by Sex",
+    x = "Year",
+    y = "Median Number of Days",
+    color = "Sex"
+  ) 
+
+dataDiagnosed %>% 
+  filter(group == "Young") %>%
+  ggplot(aes(
+    x = referral_year, 
+    y = days_from_referral_to_diagnosis, 
+    colour = gender))+
+  stat_summary(fun = median, geom = "line")+
+  stat_summary(fun = median, geom = "point")+
+  scale_x_continuous(breaks = 2015:2026)+
+  labs(
+     title = "Median Referral to Diagnosis Waiting Time by Sex",
+    x = "Year",
+    y = "Median Number of Days"
+  )
+
+dataDiagnosed %>%
+  filter(group == "Young") %>%
+  filter(referral_year >2019) %>%
+  group_by(gender) %>%
+  summarise(
+    median_wait_time = median(days_from_referral_to_diagnosis,na.rm = TRUE), .groups = "drop") %>%
+  gt()
+
+```
+```{r Wait time breakdown by ethnicity2}
+dataCleaned %>%
+  filter(group == "Young") %>%
+  ggplot(aes(x = referral_year, y = days_from_referral_to_first_appointment, colour = ethnicity_strat)) +
+  # Use stat_summary to calculate the mean on the fly
+  stat_summary(fun = median, geom = "line") +
+  stat_summary(fun = median, geom = "point") +
+  scale_x_continuous(breaks = 2015:2026) +
+  labs(
+    title = "Median Referral to Appointment Waiting Time by Ethnicity",
+    x = "Year",
+    y = "Median Number of Days"
+  ) 
+
+dataDiagnosed %>% 
+  filter(group == "Young") %>%
+  ggplot(aes(
+    x = referral_year, 
+    y = days_from_referral_to_diagnosis, 
+    colour = ethnicity_strat))+
+  stat_summary(fun = median, geom = "line")+
+  stat_summary(fun = median, geom = "point")+
+  scale_x_continuous(breaks = 2015:2026)+
+  labs(
+     title = "Median Referral to Diagnosis Waiting Time by ethnicity",
+    x = "Year",
+    y = "Median Number of Days"
+  )
+
+dataDiagnosed %>%
+  filter(group == "Young") %>%
+  filter(referral_year >2019) %>%
+  group_by(ethnicity = ethnicity_strat) %>%
+  summarise(
+    median_wait_time = median(days_from_referral_to_diagnosis,na.rm = TRUE), .groups = "drop") %>%
+  gt()
+
+```
+
+## Wait time others
+```{r FIG_Wait Time breakdown by interpreter}
+dataCleaned %>%
+  filter(group == "Young") %>%
+  ggplot(aes(x = referral_year, y = days_from_referral_to_first_appointment, colour = interpreter_required)) +
+  # Use stat_summary to calculate the mean on the fly
+  stat_summary(fun = median, geom = "line") +
+  stat_summary(fun = median, geom = "point") +
+  scale_x_continuous(breaks = 2015:2026) +
+  labs(
+    title = "Median Referral to Appointment Waiting Time by interpreter need",
+    x = "Year",
+    y = "Median Number of Days"
+  ) 
+
+dataDiagnosed %>% 
+  filter(group == "Young") %>%
+  ggplot(aes(
+    x = referral_year, 
+    y = days_from_referral_to_diagnosis, 
+    colour = interpreter_required))+
+  stat_summary(fun = median, geom = "line")+
+  stat_summary(fun = median, geom = "point")+
+  scale_x_continuous(breaks = 2015:2026)+
+  labs(
+     title = "Median Referral to Diagnosis Waiting Time by interpreter need",
+    x = "Year",
+    y = "Median Number of Days"
+  )
+
+#First apppointment can happen without an interpreter - look into it.
+
+dataDiagnosed %>%
+  filter(group == "Young") %>%
+  filter(referral_year >2019) %>%
+  group_by(interpreter_required) %>%
+  summarise(
+    median_wait_time = median(days_from_referral_to_diagnosis,na.rm = TRUE), .groups = "drop") %>%
+  gt()
+
+```
+```{r FIG_Wait Time breakdown by diagnosis}
+dataDiagnosed %>% 
+  filter(group == "Young") %>%
+  #filter(mapping_rank <6) %>%
+  ggplot(aes(
+    x = referral_year, 
+    y = days_from_referral_to_diagnosis, 
+    colour = diagnosis_coding_higher_level))+
+  stat_summary(fun = median, geom = "line")+
+  stat_summary(fun = median, geom = "point")+
+  scale_x_continuous(breaks = 2015:2026)+
+  labs(
+     title = "Median Referral to Diagnosis Waiting Time by top 5 diagnosis",
+    x = "Year",
+    y = "Median Number of Days"
+  )
+
+## Drill into feared complaint  - old people and young people in feared complaint
+## Group by dementia vs non dementia vs others 
+```
+
+## Wait times correlations
+```{r correlation}
+helperCor <- dataPrepared %>%
+  mutate(across(c(gender, group, ethnicity_strat, interpreter_required, diagnosis_coding_lower_level), as.factor))
+
+# 2. Run the linear regression model
+model <- lm(days_from_referral_to_diagnosis ~ group*gender + group*ethnicity_strat  + group*diagnosis_coding_lower_level, data = helperCor)
+# 3. View the statistical results
+summary(model)
+
+```
+
+
+
+
+# Diagnosis
+## Missing data
+YOUNG
+```{r Number of missing data} 
+numMissing = nrow(dataMissingDiagnosis)
+percentMissing = percent(numMissing/nrow(dataCleaned), accuracy = 0.1)
+
+cat("Number of missing diagnosis: ", 
+     numMissing,
+      ", ",
+      "Percentage missing = ", 
+      percentMissing)
+
+## restrict to before 24
+```
+
+```{r TABLE_Missing diagnosis demographics}
+tableMissingDiagnosisDemographics <- tbl_merge(
+  tbls = list(
+      tb11 <- tbl_summary(
+      dataMissingDiagnosis,
+      include = c(gender, group, ethnicity_strat)
+    ),
+    tb12 <- tbl_summary(
+      dataCleaned,
+      include = c(gender, group, ethnicity_strat)
+    ) 
+  ),
+  tab_spanner = c("Missing Diagnosis","All Accepted Referrals")
+)
+
+tableMissingDiagnosisDemographics
+```
+
+```{r TABLE Missing reasons}
+tableMissingDiagnosisReasons <- 
+  tbl_summary(
+    missingDataValidatedSample,
+    include = `Reason why no diagnosis`,
+    sort = list(`Reason why no diagnosis` ~ "frequency")
+  ) 
+
+tableMissingDiagnosisReasons
+
+## Temporailly unavailable + no contact together
+```
+
+
+## All diagnoses
+
+```{r FIG_Overall Diagnosis Breakdown}
+pieDiagnosisAll<-plot_ly(mappingDiagnosisLookup, 
+        labels = ~mapping_code, 
+        values = ~freq,
+        type = 'pie',
+        textinfo = 'percent'
+        ) %>%
+  layout(title = 'Diagnosis break down (2015-2025）')
+
+print(pieDiagnosisAll)
+
+#Explain - ethnicity? cardiovascular burden? diagnosis? 
+```
+
+
+```{r TABLE_Overall Diagnosis Old vs Young}
+dataDiagnosed %>%
+  select(diagnosis_coding_higher_level, group) %>%
+  tbl_summary(
+    by = group,
+    statistic = all_categorical() ~ "{p}%", # Displays only the percentage
+    sort = list(diagnosis_coding_higher_level ~ "frequency")
+  ) %>%
+  modify_header(label = "**Diagnosis**")
+
+## break down of young people with dementia diagnosis
+dataDiagnosed %>%
+  select(diagnosis_coding_lower_level,group) %>%
+  tbl_summary(
+    by = group,
+    sort = list(diagnosis_coding_lower_level ~ "frequency")
+  ) %>%
+  modify_header(label = "**Diagnosis**")
+```
+## Diagnosis trends
+
+```{r FIG_Overall disagnosis trend Old vs Young}
+dataDiagnosed %>%
+  ggplot(aes(x= year(team_start_date),color = group))+
+  geom_line(stat="count")+
+  geom_point(stat = "count")+
+  scale_x_continuous(breaks = 2015:2026)+
+  scale_y_continuous(breaks = seq(100,700,100))+
+  labs(
+    title = "Annual Diagnosis Breakdown (2015-2025)",
+    x = "Year",
+    y = "Number of Diagnosis"
+    )
+
+# Actually stable.
+```
+
+```{r FIG_Top 7 diagnosis trend in young people}
+# Top 7 diagnosis trend
+dataDiagnosed %>%
+  filter(group == "Young") %>%
+  ggplot(aes(x= year(team_start_date),color = diagnosis_coding_higher_level))+
+  geom_line(stat="count")+
+  geom_point(stat = "count")+
+  scale_x_continuous(breaks = 2015:2026)+
+  labs(
+    title = "Annual Diagnosis Breakdown In Young People (2015-2025)",
+    x = "Year",
+    y = "Number of Diagnosis"
+  )
+```
+
+```{r FIG_Top 7 in Young people_Highlight to explain decrease in diagnosis}
+dataDiagnosed %>%
+  filter(group == "Young") %>%
+  ggplot(aes(x = year(team_start_date), color = diagnosis_coding_higher_level)) +
+  geom_line(stat = "count") +
+  geom_point(stat = "count") +
+  # Add the highlight condition here:
+  gghighlight(diagnosis_coding_higher_level %in% c("Feared complaint", "Depression", "Dementia")) +
+  scale_x_continuous(breaks = 2015:2026) +
+  labs(
+    title = "Annual Diagnosis Breakdown in Young People (2015-2025)",
+    x = "Year",
+    y = "Number of Diagnosis"
+  )
+```
+
+## Demographics 
+```{r Diagnosis Demo}
+
+# 1. Create the breakdown table from dataDiagnosed
+tab_diagnosed <- dataDiagnosed %>%
+  filter(group == "Young") %>%
+  mutate(mapping_code = factor(mapping_code),
+         interpreter_required = replace_na(as.character(interpreter_required), "N")) %>% 
+  tbl_summary(
+    by = mapping_code,
+    include = c(gender, ethnicity_strat, interpreter_required),
+    sort = all_categorical() ~ "frequency"
+  )
+
+# 2. Create the overall column from dataCleaned (now filtered to Young)
+tab_cleaned <- dataCleaned %>%
+  filter(group == "Young") %>% 
+  mutate(
+    interpreter_required = replace_na(as.character(interpreter_required), "N")
+  ) %>%
+  tbl_summary(
+    include = c(gender, ethnicity_strat, interpreter_required),
+    sort = all_categorical() ~ "frequency"
+  ) %>%
+  modify_header(stat_0 = "**All Accepted Referral**") 
+
+# 3. Merge them side-by-side
+tbl_merge(
+  tbls = list(tab_cleaned, tab_diagnosed),
+  tab_spanner = c("**Baseline**", "**Diagnosis Breakdown**")
+) %>%
+  modify_header(label = "**Diagnosis**")
+```
+## Earliest diagnosis
+```{r Earliest diagnosis} 
+# Fix the typo before going into any specific diagnosis analysis
+dataDiagnosed <- dataDiagnosed %>% 
+  mutate(
+    diagnosis_coding_lower_level = case_when(
+      diagnosis_coding_lower_level == "Vascular Dementia" ~ "Vascular dementia",
+      TRUE ~ diagnosis_coding_lower_level
+    )
+  )
+
+# By higher categories
+
+minAgeHigherCat <- dataDiagnosed %>% 
+  group_by(diagnosis_coding_higher_level) %>% 
+  summarise(min(age_at_referral),n(),.groups = "drop") %>%
+  gt()
+
+minAgeHigherCat
+
+# By lower categories
+minAgeLowerCat <- dataDiagnosed %>%
+  group_by(diagnosis_coding_lower_level) %>%
+  summarise(
+    min_age = min(age_at_referral, na.rm = TRUE),
+    n = n(),
+    .groups = "drop"
+  ) %>%
+  arrange(
+    desc(diagnosis_coding_lower_level == "Vascular dementia"),
+    desc(str_detect(diagnosis_coding_lower_level, "[Dd]ementia")),
+    diagnosis_coding_lower_level
+  ) %>%
+  arrange(desc(min_age)) %>%
+  filter(diagnosis_coding_lower_level != "NA") %>%
+  gt()
+
+minAgeLowerCat
+
+```
+
+## Gender & ethnicity & age in different types of diagnosis
+```{r Everyone}
+# By age - higher level
+dataDiagnosed %>% 
+  filter(!is.na(diagnosis_coding_lower_level)) %>% 
+  group_by(group, diagnosis_coding_higher_level) %>% 
+  summarise(count = n(), .groups = "drop") %>% 
+  group_by(group) %>%                         
+  mutate(prop = count / sum(count)) %>% 
+  ggplot(aes(x = group, y = prop, fill = factor(diagnosis_coding_higher_level))) + 
+  geom_bar(stat = "identity") + 
+  labs(title = "Distribution of Diagnoses by Age Group") + 
+  scale_fill_manual(values = my_colors) + 
+  geom_text(aes(label = scales::percent(prop, accuracy = 1)),  # 👈
+            position = position_stack(vjust = 0.5),
+            color = "white",
+            size = 3) +
+  theme(axis.text.x = element_text(angle = 60, hjust = 1)) 
+
+# By age - lower level - only dementia
+dataDiagnosed %>% 
+  filter(diagnosis_coding_lower_level %in% c("Alzheimer's dementia", "Vascular dementia", "Mixed dementia", "Dementia, other")) %>%
+  filter(!is.na(diagnosis_coding_lower_level)) %>% 
+  group_by(group, diagnosis_coding_lower_level) %>% 
+  summarise(count = n(), .groups = "drop") %>% 
+  group_by(group) %>%                         
+  mutate(prop = count / sum(count)) %>% 
+  ggplot(aes(x = group, y = prop, fill = factor(diagnosis_coding_lower_level))) + 
+  geom_bar(stat = "identity") + 
+  labs(title = "Distribution of Diagnoses by Age Group") + 
+  geom_text(aes(label = scales::percent(prop, accuracy = 1)),  # 👈
+            position = position_stack(vjust = 0.5),
+            color = "white",
+            size = 3) +
+  scale_fill_paletteer_d("ggsci::nrc_npg") +
+  theme(axis.text.x = element_text(angle = 60, hjust = 1)) 
+
+# By gender
+dataDiagnosed %>% 
+  filter(!is.na(diagnosis_coding_lower_level)) %>% 
+  group_by(group, gender, diagnosis_coding_higher_level) %>% 
+  summarise(count = n(), .groups = "drop") %>% 
+  group_by(group, gender) %>%                         
+  mutate(prop = count / sum(count)) %>% 
+  ggplot(aes(x = gender, y = prop, fill = factor(diagnosis_coding_higher_level))) + 
+  geom_bar(stat = "identity") + 
+  labs(title = "Distribution of Diagnoses by Sex and Age Group") + 
+  geom_text(aes(label = scales::percent(prop, accuracy = 1)),  # 👈
+            position = position_stack(vjust = 0.5),
+            color = "white",
+            size = 3) +
+  scale_fill_manual(values = my_colors) + 
+  theme(axis.text.x = element_text(angle = 60, hjust = 1)) +
+  facet_wrap(~ group)                         
+
+# By ethnicity
+dataDiagnosed %>% 
+  filter(!is.na(diagnosis_coding_lower_level)) %>% 
+  group_by(group, ethnicity_strat, diagnosis_coding_higher_level) %>% 
+  summarise(count = n(), .groups = "drop") %>% 
+  group_by(group, ethnicity_strat) %>%                         
+  mutate(prop = count / sum(count)) %>% 
+  ggplot(aes(x = ethnicity_strat, y = prop, fill = factor(diagnosis_coding_higher_level))) + 
+  geom_bar(stat = "identity") + 
+  labs(title = "Distribution of Diagnoses by Ethnicity and Age Group") + 
+  geom_text(aes(label = scales::percent(prop, accuracy = 1)),  # 👈
+            position = position_stack(vjust = 0.5),
+            color = "white",
+            size = 3) +
+  scale_fill_manual(values = my_colors) + 
+  theme(axis.text.x = element_text(angle = 60, hjust = 1)) +
+  facet_wrap(~ group)                   
+
+# By ethnicity - lower level - only dementia
+dataDiagnosed %>% 
+  filter(group == "Young") %>%
+  filter(diagnosis_coding_lower_level %in% c("Alzheimer's dementia", "Vascular dementia", "Mixed dementia", "Dementia, other")) %>%
+  filter(!is.na(diagnosis_coding_lower_level)) %>% 
+  group_by(ethnicity = ethnicity_strat, diagnosis_coding_lower_level) %>% 
+  summarise(count = n(), .groups = "drop") %>% 
+  group_by(ethnicity) %>%                         
+  mutate(prop = count / sum(count)) %>% 
+  ggplot(aes(x = ethnicity, y = prop, fill = factor(diagnosis_coding_lower_level))) + 
+  geom_bar(stat = "identity") + 
+  labs(title = "Distribution of Diagnoses by Ethnicity") + 
+  geom_text(aes(label = scales::percent(prop, accuracy = 1)),  # 👈
+            position = position_stack(vjust = 0.5),
+            color = "white",
+            size = 3) +
+  scale_fill_paletteer_d("ggsci::nrc_npg") 
+# By gender - lower level - only dementia
+dataDiagnosed %>% 
+  filter(group == "Young") %>%
+  filter(diagnosis_coding_lower_level %in% c("Alzheimer's dementia", "Vascular dementia", "Mixed dementia", "Dementia, other")) %>%
+  filter(!is.na(diagnosis_coding_lower_level)) %>% 
+  group_by(gender, diagnosis_coding_lower_level) %>% 
+  summarise(count = n(), .groups = "drop") %>% 
+  group_by(gender) %>%                         
+  mutate(prop = count / sum(count)) %>% 
+  ggplot(aes(x = gender, y = prop, fill = factor(diagnosis_coding_lower_level))) + 
+  geom_bar(stat = "identity") + 
+  labs(title = "Distribution of Diagnoses by Gender") + 
+  geom_text(aes(label = scales::percent(prop, accuracy = 1)),  # 👈
+            position = position_stack(vjust = 0.5),
+            color = "white",
+            size = 3) +
+  scale_fill_paletteer_d("ggsci::nrc_npg")
+
+# What are the other dementia subtypes for white people
+dataDiagnosed %>% 
+  filter(group=="Young") %>%
+  filter(ethnicity_strat == "White") %>%
+  group_by(mapping_code) %>%
+  summarise(
+    n = n(), 
+    percentage = percent(n/nrow(.))
+  )
+
+```
+
+
+## Specific diagnosis
+```{r}
+# By gender
+dataDiagnosed %>%
+  filter(!is.na(diagnosis_coding_lower_level)) %>%
+  group_by(group, diagnosis_coding_lower_level, gender) %>%
+  summarise(count = n(), .groups = "drop") %>%
+  group_by(group, diagnosis_coding_lower_level) %>%
+  mutate(prop = count / sum(count)) %>%
+  ungroup() %>%
+  mutate(
+    group = factor(group, levels = c("Young", "Old")),
+    diagnosis_coding_lower_level = {
+      young_female_props <- filter(., group == "Young", gender == "Female") %>%  # 👈 filter to young females
+        select(diagnosis_coding_lower_level, prop)
+      reorder(diagnosis_coding_lower_level, 
+              young_female_props$prop[match(diagnosis_coding_lower_level, 
+                                            young_female_props$diagnosis_coding_lower_level)],
+              FUN = function(x) max(x, na.rm = TRUE))
+    }
+  ) %>%
+  ggplot(aes(x = diagnosis_coding_lower_level, y = prop, fill = factor(gender))) +
+  geom_bar(stat = "identity") +
+  labs(title = "Distribution of Diagnoses by Sex and Age Group") +
+  scale_fill_manual(values = my_colors) +
+  theme(axis.text.x = element_text(angle = 60, hjust = 1)) +
+  facet_wrap(~ group)
+
+
+
+# By ethnicity
+dataDiagnosed %>%
+  filter(!is.na(diagnosis_coding_lower_level)) %>%
+  group_by(group, diagnosis_coding_lower_level, ethnicity_strat) %>%
+  summarise(count = n(), .groups = "drop") %>%
+  group_by(group, diagnosis_coding_lower_level) %>%
+  mutate(prop = count / sum(count)) %>%
+  ungroup() %>%
+  mutate(
+    group = factor(group, levels = c("Young", "Old")),
+    diagnosis_coding_lower_level = {
+      young_bangladeshi_props <- filter(., group == "Young", ethnicity_strat == "Bangladeshi") %>%
+        select(diagnosis_coding_lower_level, prop)
+      reorder(diagnosis_coding_lower_level,
+              young_bangladeshi_props$prop[match(diagnosis_coding_lower_level,
+                                                 young_bangladeshi_props$diagnosis_coding_lower_level)],
+              FUN = function(x) max(x, na.rm = TRUE))
+    }
+  ) %>%
+  ggplot(aes(x = diagnosis_coding_lower_level, y = prop, fill = factor(ethnicity_strat))) +
+  geom_bar(stat = "identity") +
+  labs(title = "Distribution of Diagnoses by Ethnicity and Age Group") +
+  scale_fill_manual(values = my_colors) +
+  theme(axis.text.x = element_text(angle = 60, hjust = 1)) +
+  facet_wrap(~ group)
+```
+## "Other dementia"
+```{r}
+dataDiagnosed %>% 
+  filter(group == "Young" & diagnosis_coding_lower_level == "Dementia, other" ) %>%
+  group_by(diagnosis_name) %>%
+  summarise(
+    Number = n(),
+    Percent = percent(n()/nrow(.))
+    ) %>%
+  arrange(desc(Number)) %>%
+  gt()
+
+dataDiagnosed %>% 
+  filter(group == "Old" & diagnosis_coding_lower_level == "Dementia, other" ) %>%
+  group_by(diagnosis_name) %>%
+  summarise(
+    Number = n(),
+    Percent = percent(n()/nrow(.))
+    ) %>%
+  arrange(desc(Number)) %>%
+  gt()
+
+
+# Could the others be interim diagnosis? 
+dataAllYoungClients %>% 
+  filter(eventual_diagnosis_higher_level == "Dementia") %>%
+  group_by(eventual_diagnosis_lower_level) %>%
+  summarise(
+    Number = n(),
+    Percent = percent(n()/nrow(.))
+    ) %>%
+  arrange(desc(Number)) %>%
+  gt()
+
+dataAllYoungClients %>% 
+  filter(eventual_diagnosis_lower_level == "Dementia, other" ) %>%
+  group_by(eventual_diagnosis) %>%
+  summarise(
+    Number = n(),
+    Percent = percent(n()/nrow(.))
+    ) %>%
+  arrange(desc(Number)) %>%
+  gt()
+
+young_others_to_code <- dataAllYoungClients %>% 
+  filter(eventual_diagnosis == "Unspecified dementia" ) %>%
+  arrange(desc(first_year))
+
+write.csv(young_others_to_code, "young_others_to_code.csv")
+```
+
+
+# Repeat Referrals
+People who are repeatedly referred and eventually seen are not more likely to be diagnosed dementia, nor are they swaying towards any demographics. 
+No difference is significant. 
+If repeatedly reffered three times or more then feared complaints goes up a little bit but also proportion of dementia diagnosis goes up. If we just look at those repeatedly referred then basically the same even though clinical intuition says they are very different. ALl this suggests the repeatedly referred people might be a clinically rather heterogenous group (even tho demographically they can be similar).
+
+```{r preparation}
+# Build a repeat referral dataframe
+dataAllClients <- dataPrepared %>%
+  group_by(client_id) %>%
+  summarise(
+    gender = first(gender),
+    ethnicity_strat = first(ethnicity_strat),
+    interpreter_required = first(interpreter_required),
+    first_year = first(referral_year),
+    num_of_rejected_ref = sum(rejected == "Yes", na.rm = TRUE),
+    repeatedly_referred = sum(rejected == "Yes", na.rm = TRUE) > 0 & any(rejected == "Unknown"),
+    repeatedly_referred_and_diagnosed = sum(rejected == "Yes", na.rm = TRUE) > 0 & any(!is.na(diagnosis_name)),
+    eventual_diagnosis = last(na.omit(diagnosis_name)),
+    eventual_diagnosis_lower_level = last(na.omit(diagnosis_coding_lower_level)),
+    eventual_diagnosis_higher_level = last(na.omit(diagnosis_coding_higher_level))
+  ) %>%
+  ungroup()
+
+dataAllClients <- dataAllClients %>%
+  mutate(interpreter_required = ifelse(is.na(interpreter_required),"N",interpreter_required))
+```
+
+```{r How many repeat referrers?}
+# How many repeat referrers? 
+dataAllClients %>% 
+  count(repeatedly_referred) %>%
+  mutate(proportion = percent(n/sum(n),accuracy = 0.1)) %>%
+  gt()
+
+# Does this change over year? 
+dataAllClients %>%
+  filter(repeatedly_referred == "TRUE") %>%
+  group_by(referral_year = first_year) %>%
+  summarise(
+    n = n()
+  ) %>%
+  gt()
+```
+
+```{r What are the characteristics of the repeatedly referred?}
+# characteristics of people repeatedly referred and eventually accepted
+tbl1 <- dataAllClients %>%
+  filter(repeatedly_referred == "TRUE") %>%
+  tbl_summary(
+    include = c("gender","ethnicity_strat","interpreter_required","eventual_diagnosis_higher_level","eventual_diagnosis_lower_level"),
+    label = ethnicity_strat ~ "ethnicity",
+    sort = all_categorical(TRUE) ~ "frequency"
+  )
+
+# characteristics of people repeatedly_referred_three_times_or_more
+tbl2 <- dataAllClients %>%
+  mutate(repeatedly_referred_three_times_or_more = num_of_rejected_ref>=2) %>%
+  filter(repeatedly_referred_three_times_or_more == "TRUE") %>%
+  tbl_summary(
+    include = c("gender","ethnicity_strat","interpreter_required","eventual_diagnosis_higher_level","eventual_diagnosis_lower_level"),
+    label = ethnicity_strat ~ "ethnicity",
+    sort = all_categorical(TRUE) ~ "frequency"
+  )
+
+# characteristics of everyone
+tbl3 <- dataAllClients %>%
+  tbl_summary(
+    include = c("gender","ethnicity_strat","interpreter_required","eventual_diagnosis_higher_level","eventual_diagnosis_lower_level"),
+    label = ethnicity_strat ~ "ethnicity",
+    sort = all_categorical(TRUE) ~"frequency"
+  )
+
+
+
+# merge table
+tbl_merge(
+  tbls = list(tbl1,tbl2,tbl3),
+  tab_spanner = c("**Repeatedly Referred**", "**Repeatedly Referred 3 Or More Times**","**All Clients**")
+
+)
+```
+
+```{r preparation2: young people dataframe}
+# Build a repeat referral dataframe
+dataAllYoungClients <- dataPrepared %>%
+  filter(group == "Young") %>%
+  group_by(client_id) %>%
+  summarise(
+    gender = first(gender),
+    ethnicity_strat = first(ethnicity_strat),
+    interpreter_required = first(interpreter_required),
+    first_year = first(referral_year),
+    num_of_rejected_ref = sum(rejected == "Yes", na.rm = TRUE),
+    repeatedly_referred = sum(rejected == "Yes", na.rm = TRUE) > 0 & any(rejected == "Unknown"),
+    repeatedly_referred_and_diagnosed = sum(rejected == "Yes", na.rm = TRUE) > 0 & any(!is.na(diagnosis_name)),
+    eventual_diagnosis = last(na.omit(diagnosis_name)),
+    eventual_diagnosis_lower_level = last(na.omit(diagnosis_coding_lower_level)),
+    eventual_diagnosis_higher_level = last(na.omit(diagnosis_coding_higher_level))
+  ) %>%
+  ungroup()
+
+dataAllYoungClients <- dataAllYoungClients %>%
+  mutate(interpreter_required = ifelse(is.na(interpreter_required),"N",interpreter_required))
+```
+
+```{r What are the characteristics of the repeatedly referred young people?}
+# characteristics of people repeatedly referred and eventually accepted
+tbl1 <- dataAllYoungClients %>%
+  filter(repeatedly_referred == "TRUE") %>%
+  tbl_summary(
+    include = c("gender","ethnicity_strat","interpreter_required","eventual_diagnosis_higher_level","eventual_diagnosis_lower_level"),
+    label = ethnicity_strat ~ "ethnicity",
+    sort = all_categorical(TRUE) ~ "frequency"
+  )
+
+# characteristics of people repeatedly_referred_three_times_or_more
+tbl2 <- dataAllYoungClients %>%
+  mutate(repeatedly_referred_three_times_or_more = num_of_rejected_ref>=2) %>%
+  filter(repeatedly_referred_three_times_or_more == "TRUE") %>%
+  tbl_summary(
+    include = c("gender","ethnicity_strat","interpreter_required","eventual_diagnosis_higher_level","eventual_diagnosis_lower_level"),
+    label = ethnicity_strat ~ "ethnicity",
+    sort = all_categorical(TRUE) ~ "frequency"
+  )
+
+# characteristics of everyone
+tbl3 <- dataAllYoungClients %>%
+  tbl_summary(
+    include = c("gender","ethnicity_strat","interpreter_required","eventual_diagnosis_higher_level","eventual_diagnosis_lower_level"),
+    label = ethnicity_strat ~ "ethnicity",
+    sort = all_categorical(TRUE) ~"frequency"
+  )
+
+
+
+# merge table
+tbl_merge(
+  tbls = list(tbl1,tbl2,tbl3),
+  tab_spanner = c("**Repeatedly Referred**", "**Repeatedly Referred 3 Or More Times**","**All Clients**")
+
+)
+```
+
+```{r among repeat referrers, who get diagnosis}
+# Among the repeatedly referred, are there gender and ethnicity differences to the proportion of people who end up getting a dementia diagnosis? 
+dataAllYoungClients %>%
+  filter(repeatedly_referred == "TRUE") %>%
+  #filter(!is.na(eventual_diagnosis_higher_level)) %>%
+  group_by(Ethnicity = ethnicity_strat) %>%
+  summarise(
+    Eventual_Dementia = sum(eventual_diagnosis_higher_level == "Dementia",na.rm = TRUE),
+    Num_Repeatedly_Referred = n(),
+    Percent = percent(Eventual_Dementia/n())
+  ) %>%
+  gt()
+  
+
+# Do this for all higher levels
+dataAllYoungClients %>%
+  filter(repeatedly_referred == "TRUE") %>%
+  #filter(!is.na(eventual_diagnosis_higher_level)) %>%
+  group_by(Ethnicity = ethnicity_strat) %>%
+  summarise(
+    Dementia = percent(sum(eventual_diagnosis_higher_level == "Dementia",na.rm = TRUE)/n()),
+    MCI = percent(sum(eventual_diagnosis_higher_level == "MCI",na.rm = TRUE)/n()),
+    Depression = percent(sum(eventual_diagnosis_higher_level == "Depression",na.rm = TRUE)/n()),
+    Feared_Complaint = percent(sum(eventual_diagnosis_higher_level == "Feared complaint",na.rm = TRUE)/n()),
+    Other = percent(sum(eventual_diagnosis_higher_level == "Other",na.rm = TRUE)/n())
+  ) %>%
+  gt()
+  
+
+
+```
+
+
+
+```{r Are people repeatedly referred more likely to get diagnosed with dementia?}
+# % of dementia diagnosis in people repeatedly referred
+dataAllClients %>%
+  mutate(dementia = eventual_diagnosis_higher_level == "Dementia") %>%
+  tbl_summary(
+    include = "dementia",
+    by = repeatedly_referred,
+    label = dementia ~ "Dementia diagnosis"
+  ) %>%
+  add_p()
+  
+```
+
+
+
+
+
+## Deprecated
+```{r How many repeat referrals?, eval=FALSE, include=FALSE}
+library(dplyr)
+library(scales)
+
+# ==========================================
+# 1. ANALYSIS FOR YOUNG
+# ==========================================
+pre_accepted_young <- dataPrepared %>%
+  filter(group == "Young") %>%
+  arrange(client_id, referral_date) %>%
+  group_by(client_id) %>%
+  mutate(first_accepted_row = match(TRUE, rejected != "Yes")) %>%
+  filter(!is.na(first_accepted_row)) %>%
+  filter(row_number() <= first_accepted_row) %>%
+  summarise(referral_count_before_accepted = n(), .groups = "drop") %>%
+  filter(referral_count_before_accepted > 1)
+
+summary_young <- pre_accepted_young %>%
+  summarise(
+    group = "Young",
+    total_rejected = n_distinct(client_id),
+    repeat_proportion = percent(total_rejected / sum(dataPrepared$rejected == "Yes" & dataPrepared$group == "Young", na.rm = TRUE), accuracy = 0.1),
+    mean_referrals = mean(referral_count_before_accepted)
+  )
+
+# ==========================================
+# 2. ANALYSIS FOR OLD
+# ==========================================
+pre_accepted_old <- dataPrepared %>%
+  filter(group == "Old") %>%
+  arrange(client_id, referral_date) %>%
+  group_by(client_id) %>%
+  mutate(first_accepted_row = match(TRUE, rejected != "Yes")) %>%
+  filter(!is.na(first_accepted_row)) %>%
+  filter(row_number() <= first_accepted_row) %>%
+  summarise(referral_count_before_accepted = n(), .groups = "drop") %>%
+  filter(referral_count_before_accepted > 1)
+
+summary_old <- pre_accepted_old %>%
+  summarise(
+    group = "Old",
+    total_rejected = n_distinct(client_id),
+    repeat_proportion = percent(total_rejected / sum(dataPrepared$rejected == "Yes" & dataPrepared$group == "Old", na.rm = TRUE), accuracy = 0.1),
+    mean_referrals = mean(referral_count_before_accepted)
+  )
+
+# ==========================================
+# 3. APPEND ROWS TOGETHER
+# ==========================================
+final_summary <- bind_rows(summary_young, summary_old)
+
+print(final_summary)
+print("repeat_proportion: the percent of rejected referrals that are repeat referrals")
+
+```
+
+```{r Screening comparison, eval=FALSE, include=FALSE}
+# 1. Isolate the exact diagnosis event for each young person
+diagnosed_young_cohorts <- dataPrepared %>%
+  filter(group == "Young") %>%
+  arrange(client_id, referral_date) %>%
+  group_by(client_id) %>%
+  # Find the row index of the first successful diagnosis
+  mutate(first_diag_row = match(TRUE, has_diagnosis)) %>%
+  # Keep only clients who received a diagnosis, and pick that exact row
+  filter(!is.na(first_diag_row) & row_number() == first_diag_row) %>%
+  ungroup() %>%
+  # Define the two cohorts
+  mutate(
+    cohort = case_when(
+      first_diag_row == 1 ~ "First Referral",
+      first_diag_row > 1  ~ "Repeat Referral"
+    ),
+    cohort = factor(cohort, levels = c("First Referral", "Repeat Referral"))
+  )
+
+# 2. Compare the diagnoses side-by-side
+diagnosed_young_cohorts %>%
+  select(cohort, mapping_code) %>%
+  tbl_summary(
+    by = cohort,
+    label = list(mapping_code ~ "Diagnosis (Mapping Code)"),
+    missing = "no"
+  ) %>%
+  add_overall(
+    last = TRUE, 
+    col_label = "**All Diagnosed Young People**"
+  ) %>%
+  modify_header(label = "**Outcome**")
+```
+
+# Interpreter need
+```{r}
+dataCleaned %>%
+  mutate(interpretation_need = case_when(
+    interpreter_required == "Y" ~ "Y",
+    is.na(interpreter_required) ~ "N"
+  ))%>%
+  group_by(interpretation_need) %>%
+  summarise(
+    n=n(),
+    percentage = percent(n()/nrow(.))
+    )
+```
+
+# Finishing touches
+## Demographics of referral
+```{r demographics}
+dataPrepared %>%
+  filter(gender != "Unknown") %>%
+  mutate(across(where(is.factor), forcats::fct_drop)) %>%
+  group_by(group) %>%
+  tbl_summary(
+    by = group,
+    include = c(age_at_referral, gender, ethnicity_strat),
+    statistic = list(age_at_referral ~ "{mean}"),
+    label = list(ethnicity_strat ~ "Ethnicity", age_at_referral ~ "Average Age", gender ~ "Gender"),
+    digits = list(
+      age_at_referral ~ 1,                        # 1 decimal for mean/SD
+      all_categorical() ~ c(0, 1)     # 0 decimals for n, 1 decimal for %
+    ),
+    sort = all_categorical() ~ "frequency"
+  )
+```
+## Referral trends (young only)
+```{r}
+# Referral numbers trend
+helperCombined %>%
+  mutate(status = fct_relevel(status, "All Referrals", "Accepted Only")) %>%
+  filter(status == "All Referrals") %>%
+  ggplot(aes(x= year(team_start_date),color = group))+
+  geom_line(stat="count")+
+  geom_point(stat = "count")+
+  scale_x_continuous(breaks = 2015:2026)+
+  scale_y_continuous(breaks = seq(100,2000,200))+
+  scale_linetype_manual(values = c("All Referrals" = "solid"))+
+  labs(
+    title = "Annual Referral Volume (2015-2025)",
+    x = "Year",
+    y = "Number of Referrals"
+  )
+
+## 2019: Splitted referral decision making from CMHT
+```
+
+```{r FIG_Young Onset Annual Referral Trend By Sex}
+# Referral numbers trend
+helperCombined %>%
+    filter(status == "All Referrals") %>%
+  filter(group == "Young") %>%
+  ggplot(aes(x= year(team_start_date),color = gender))+
+  geom_line(stat="count")+
+  geom_point(stat = "count")+
+  scale_x_continuous(breaks = 2015:2026)+
+  scale_y_continuous(breaks = seq(100,200,100))+
+  scale_color_brewer(palette = "Set2") +
+  labs(
+    title = "Annual Young Onset Referral Volume By Sex",
+    x = "Year",
+    y = "Number of Referrals",
+    color = "Sex"
+  )
+```
+
+```{r FIG_Young Onset Annual Referral Trend By Ethnicity}
+# Referral numbers trend
+helperCombined %>%
+  filter(group == "Young") %>%
+    filter(status == "All Referrals") %>%
+  ggplot(aes(x= referral_year,color = ethnicity_strat))+
+  geom_line(stat="count")+
+  geom_point(stat = "count")+
+  scale_x_continuous(breaks = 2015:2026)+
+  scale_y_continuous(breaks = seq(100,700,100))+
+    scale_color_brewer(palette = "Set2") +
+  labs(
+    title = "Annual Referral Volume By Ethnicity Among Younger People",
+    x = "Year",
+    y = "Number of Referrals",
+    color = "Ethnicity"
+  )
+
+# Deeperrrrrr
+# depression driving referral? 
+```
+## Dementia, other
+```{r}
+dataDiagnosed %>% 
+  filter(group == "Young", diagnosis_coding_lower_level == "Dementia, other") %>% 
+  count(diagnosis_name) %>%
+  mutate(pct = n / sum(n))
+```
+# Screening rates
+```{r}
+helperCombined %>%
+  filter(referral_year_strat == "Recent(2023-2025)") %>%
+  group_by(status, ethnicity_strat) %>%
+  summarise(n = n()) %>%
+  pivot_wider(
+    names_from = status,
+    values_from = n
+  ) %>%
+  clean_names() %>%
+  mutate(pct = accepted_only/all_referrals) %>%
+  gt()
+```
+
+
+
